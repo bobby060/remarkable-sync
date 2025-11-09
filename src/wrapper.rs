@@ -7,6 +7,7 @@ use crate::api::*;
 use std::collections::HashMap;
 
 use std::fs;
+use lopdf::Document;
 
 // Top level functions called by the CLI
 
@@ -262,6 +263,352 @@ async fn download_file(
         )
         .unwrap_or_else(|_| eprintln!("Error writing file, but continuing with other files"));
     }
+}
+
+/// Counts the number of pages in a PDF file
+///
+/// # Arguments
+/// * `pdf_path` - Path to the PDF file
+///
+/// # Returns
+/// * `Result<i32, String>` - Number of pages or error
+fn count_pdf_pages(pdf_path: &str) -> Result<i32, String> {
+    let doc = Document::load(pdf_path)
+        .map_err(|e| format!("Failed to load PDF: {}", e))?;
+    Ok(doc.get_pages().len() as i32)
+}
+
+/// Pushes a PDF file to remarkable cloud in a specific folder
+///
+/// # Arguments
+/// * `pdf_path` - Path to the local PDF file
+/// * `visible_name` - Name to display in remarkable cloud (without .pdf extension)
+/// * `folder_path` - Path to the folder (e.g., "My Folder/Subfolder" or "" for root)
+pub async fn push_pdf(pdf_path: &str, visible_name: &str, folder_path: &str) {
+    let client = Client::new();
+    let token = refresh_token(&client).await.unwrap();
+
+    // Load index to find parent folder
+    let (index, _fs_map) = load_or_create_indexs().await;
+
+    // Find parent folder ID
+    let parent_id = if folder_path.is_empty() {
+        "".to_string() // Root folder
+    } else {
+        // Find folder by path
+        let folder_id = index
+            .iter()
+            .find(|(_, metadata)| {
+                metadata.doc_type == "CollectionType"
+                    && build_file_path(&index, metadata.id.as_str()) == folder_path
+            })
+            .map(|(id, _)| id.clone());
+
+        match folder_id {
+            Some(id) => id,
+            None => {
+                eprintln!("Folder '{}' not found. Using root folder.", folder_path);
+                "".to_string()
+            }
+        }
+    };
+
+    println!("Reading PDF file...");
+    let pdf_data = fs::read(pdf_path).expect("Failed to read PDF file");
+
+    let page_count = count_pdf_pages(pdf_path)
+        .expect("Failed to count PDF pages");
+
+    println!("PDF has {} pages", page_count);
+
+    // Generate UUID for the file
+    let file_id = generate_uuid();
+
+    println!("Creating file components...");
+
+    // Create metadata
+    let metadata = RawMetadata::new_for_upload(visible_name.to_string(), parent_id);
+    let metadata_json = serde_json::to_vec(&metadata).unwrap();
+
+    // Create content file
+    let content = ContentFile::new_for_pdf(page_count);
+    let content_json = serde_json::to_vec(&content).unwrap();
+
+    // Create pagedata (empty for PDFs)
+    let pagedata = b"";
+
+    println!("Uploading file components...");
+
+    // Upload all components
+    let metadata_hash = put_file_component(
+        &client,
+        &metadata_json,
+        &format!("{}.metadata", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload metadata");
+
+    let content_hash = put_file_component(
+        &client,
+        &content_json,
+        &format!("{}.content", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload content");
+
+    let pdf_hash = put_file_component(
+        &client,
+        &pdf_data,
+        &format!("{}.pdf", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload PDF");
+
+    let pagedata_hash = put_file_component(
+        &client,
+        pagedata,
+        &format!("{}.pagedata", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload pagedata");
+
+    println!("Creating file listing...");
+
+    // Create file listing (list of all components)
+    let file_listing = format!(
+        "3\n{}:0:{}.content:0:{}\n{}:0:{}.metadata:0:{}\n{}:0:{}.pagedata:0:{}\n{}:0:{}.pdf:0:{}",
+        content_hash, file_id, content_json.len(),
+        metadata_hash, file_id, metadata_json.len(),
+        pagedata_hash, file_id, pagedata.len(),
+        pdf_hash, file_id, pdf_data.len()
+    );
+
+    // Upload file listing
+    let file_listing_hash = put_file_component(
+        &client,
+        file_listing.as_bytes(),
+        &format!("{}.file", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload file listing");
+
+    println!("Updating root listing...");
+
+    // Get current root and its listing
+    let config = Config::load();
+    let root_response = get_file(&client, &config.root_key, &token)
+        .await
+        .expect("Failed to get root listing");
+    let current_root_listing = root_response.text().await.unwrap();
+
+    // Calculate total size
+    let total_size = metadata_json.len() + content_json.len() + pagedata.len() + pdf_data.len();
+
+    // Update root listing
+    let new_root_hash = update_root_listing(
+        &client,
+        &current_root_listing,
+        &file_listing_hash,
+        &file_id,
+        4, // 4 components: metadata, content, pagedata, pdf
+        total_size,
+        &token,
+    )
+    .await
+    .expect("Failed to update root listing");
+
+    println!("Updating root reference...");
+
+    // Get current generation number
+    let _root_info = get_root(&client, &token).await.unwrap();
+    // For now, use a simple incrementing generation
+    let generation = chrono::Utc::now().timestamp_millis();
+
+    // Update root reference
+    update_root_reference(&client, &new_root_hash, generation, &token)
+        .await
+        .expect("Failed to update root reference");
+
+    // Update local config with new root key
+    let mut config = Config::load();
+    config.root_key = new_root_hash.clone();
+    config.save();
+
+    // Invalidate cache
+    let _ = fs::remove_file("index.json");
+    let _ = fs::remove_file("fs_map.json");
+
+    println!("Successfully uploaded '{}' to remarkable cloud!", visible_name);
+}
+
+/// Replaces an existing PDF file with a new one
+///
+/// # Arguments
+/// * `remarkable_path` - Path to the file in remarkable cloud (e.g., "Folder/Document Name")
+/// * `new_pdf_path` - Path to the new local PDF file
+pub async fn replace_pdf(remarkable_path: &str, new_pdf_path: &str) {
+    let client = Client::new();
+    let token = refresh_token(&client).await.unwrap();
+
+    // Load index to find the file
+    let (index, fs_map) = load_or_create_indexs().await;
+
+    let file_id = fs_map
+        .get(remarkable_path)
+        .expect(&format!("File '{}' not found in remarkable cloud", remarkable_path));
+
+    let file_metadata = index
+        .get(file_id)
+        .expect("File metadata not found");
+
+    println!("Found file: {}", file_metadata.visible_name);
+    println!("Reading new PDF file...");
+
+    let pdf_data = fs::read(new_pdf_path).expect("Failed to read PDF file");
+    let page_count = count_pdf_pages(new_pdf_path)
+        .expect("Failed to count PDF pages");
+
+    println!("New PDF has {} pages", page_count);
+
+    // Create updated metadata (keep same visible name and parent)
+    let metadata = RawMetadata::new_for_upload(
+        file_metadata.visible_name.clone(),
+        file_metadata.parent.clone(),
+    );
+    let metadata_json = serde_json::to_vec(&metadata).unwrap();
+
+    // Create content file
+    let content = ContentFile::new_for_pdf(page_count);
+    let content_json = serde_json::to_vec(&content).unwrap();
+
+    // Create pagedata
+    let pagedata = b"";
+
+    println!("Uploading new file components...");
+
+    // Upload all components with same file_id
+    let metadata_hash = put_file_component(
+        &client,
+        &metadata_json,
+        &format!("{}.metadata", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload metadata");
+
+    let content_hash = put_file_component(
+        &client,
+        &content_json,
+        &format!("{}.content", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload content");
+
+    let pdf_hash = put_file_component(
+        &client,
+        &pdf_data,
+        &format!("{}.pdf", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload PDF");
+
+    let pagedata_hash = put_file_component(
+        &client,
+        pagedata,
+        &format!("{}.pagedata", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload pagedata");
+
+    println!("Creating new file listing...");
+
+    // Create file listing
+    let file_listing = format!(
+        "3\n{}:0:{}.content:0:{}\n{}:0:{}.metadata:0:{}\n{}:0:{}.pagedata:0:{}\n{}:0:{}.pdf:0:{}",
+        content_hash, file_id, content_json.len(),
+        metadata_hash, file_id, metadata_json.len(),
+        pagedata_hash, file_id, pagedata.len(),
+        pdf_hash, file_id, pdf_data.len()
+    );
+
+    // Upload new file listing
+    let new_file_listing_hash = put_file_component(
+        &client,
+        file_listing.as_bytes(),
+        &format!("{}.file", file_id),
+        &token,
+    )
+    .await
+    .expect("Failed to upload file listing");
+
+    println!("Updating root listing...");
+
+    // Get current root and its listing
+    let config = Config::load();
+    let root_response = get_file(&client, &config.root_key, &token)
+        .await
+        .expect("Failed to get root listing");
+    let current_root_listing = root_response.text().await.unwrap();
+
+    // Remove old entry and add new one
+    let lines: Vec<&str> = current_root_listing.lines().collect();
+    let mut new_lines = vec![lines[0]]; // Keep schema version
+
+    // Calculate total size
+    let total_size = metadata_json.len() + content_json.len() + pagedata.len() + pdf_data.len();
+
+    // Add all entries except the old one, then add the new one
+    for line in lines.iter().skip(1) {
+        if !line.contains(&file_id.to_string()) {
+            new_lines.push(line);
+        }
+    }
+
+    // Add new entry
+    let new_entry = format!(
+        "{}:80000000:{}:4:{}",
+        new_file_listing_hash, file_id, total_size
+    );
+    new_lines.push(&new_entry);
+
+    let new_listing = new_lines.join("\n");
+
+    // Upload new root listing
+    let new_root_hash = put_file_component(
+        &client,
+        new_listing.as_bytes(),
+        "root.docSchema",
+        &token,
+    )
+    .await
+    .expect("Failed to upload new root listing");
+
+    println!("Updating root reference...");
+
+    // Update root reference
+    let generation = chrono::Utc::now().timestamp_millis();
+    update_root_reference(&client, &new_root_hash, generation, &token)
+        .await
+        .expect("Failed to update root reference");
+
+    // Update local config
+    let mut config = Config::load();
+    config.root_key = new_root_hash.clone();
+    config.save();
+
+    // Invalidate cache
+    let _ = fs::remove_file("index.json");
+    let _ = fs::remove_file("fs_map.json");
+
+    println!("Successfully replaced '{}' with new PDF!", remarkable_path);
 }
 
 // async fn download_changed_files(client: &Client, token: &str, target_path: &str) {

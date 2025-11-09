@@ -1,5 +1,3 @@
-use api::{get_file_listing, get_root};
-use reqwest::Client;
 use std::env;
 
 mod api;
@@ -21,9 +19,10 @@ use wrapper::*;
 ///
 static USAGE: &str = "Usage:
     Configure: `remarkable-sync setup <code> [--pull <destination_path>]`
-    Pull all files: `remarkable-sync sync>`
-    Push a file: `remarkable-sync push <file_path> <remarkable_path>`
-    Get a file: `remarkable-sync -- get <remarkable_path> <destination_path>`
+    Pull all files: `remarkable-sync sync`
+    Push PDF to folder: `remarkable-sync push <pdf_path> <name> [folder_path]`
+    Replace PDF: `remarkable-sync replace <remarkable_path> <new_pdf_path>`
+    Get a file: `remarkable-sync get <remarkable_path> <destination_path>`
 ";
 
 #[tokio::main]
@@ -51,7 +50,22 @@ async fn main() {
             pull_all_files().await;
         }
         "push" => {
-            // push(&args[2], &args[3]).await;
+            if args.len() == 4 {
+                // Push to root folder
+                push_pdf(&args[2], &args[3], "").await;
+            } else if args.len() == 5 {
+                // Push to specific folder
+                push_pdf(&args[2], &args[3], &args[4]).await;
+            } else {
+                println!("{}", USAGE);
+            }
+        }
+        "replace" => {
+            if args.len() == 4 {
+                replace_pdf(&args[2], &args[3]).await;
+            } else {
+                println!("{}", USAGE);
+            }
         }
         "get" => {
             get(&args[2], &args[3]).await;
